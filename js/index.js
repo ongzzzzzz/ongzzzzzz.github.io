@@ -647,14 +647,5 @@ function computeCharges(rects) {
 
 
 
-
-
-
-
-
-// write wasm on this website??
-// hero section: randomly generated generative art (static) of something physics (random charge distribution and equipotential lines?)
-// simulate particle life? js getBoundingClientRect https://medium.com/@AlexanderObregon/how-getboundingclientrect-works-and-what-it-returns-e67f5b3700cf
+// write wasm to optimize?
 // option to have more motion or less motion
-// maybe model each boundRect as a charge and generate the equipotential field?
-// learn canvas webgl, and plot spherical harmonics
