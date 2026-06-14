@@ -101,6 +101,20 @@ if (!canvas.getContext) {
         window.addEventListener('mouseleave', () => mouseActive = false);
     }
 
+    // Creates an invisible canvas in memory and draws the fields to it
+    function renderBackgroundCache(dpr) {
+        if (cw <= 0 || ch <= 0) return;
+
+        backgroundCache = document.createElement('canvas');
+        backgroundCache.width = cw * dpr, backgroundCache.height = ch * dpr;
+        const bgCtx = backgroundCache.getContext('2d');
+        bgCtx.scale(dpr, dpr);
+
+        // Draw the static fields ONCE
+        generateField(bgCtx);
+        if (notDesktop) generatePotential(bgCtx);
+    }
+
     function init() {
         window.requestAnimationFrame(draw);
     }
@@ -120,7 +134,7 @@ if (!canvas.getContext) {
         ctx.drawImage(glCanvas, 0, 0, cw, ch);
 
         // Draw dynamic objects on top
-        drawBoundRects(ctx);
+        // drawBoundRects(ctx);
         // boundRectBouncingBalls(ctx);
 
         window.requestAnimationFrame(draw);
@@ -533,22 +547,6 @@ function renderWebGLPotential(dpr) {
     gl.uniform4f(lineColorUniformLoc, 0.0, 0.0, 0.0, 0.25); // Keeps your clean potentialColor style token match
 
     gl.drawArrays(gl.TRIANGLES, 0, 6);
-}
-
-
-// Creates an invisible canvas in memory and draws the fields to it
-function renderBackgroundCache(dpr) {
-    if (cw <= 0 || ch <= 0) return;
-
-    backgroundCache = document.createElement('canvas');
-    backgroundCache.width = cw * dpr;
-    backgroundCache.height = ch * dpr;
-    const bgCtx = backgroundCache.getContext('2d');
-    bgCtx.scale(dpr, dpr);
-
-    // Draw the static fields ONCE
-    generateField(bgCtx);
-    if (notDesktop) generatePotential(bgCtx);
 }
 
 
