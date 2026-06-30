@@ -77,8 +77,10 @@ function initCanvas() {
         const width = canvas.width = canvas.offsetWidth;
         const height = canvas.height = canvas.offsetHeight;
 
-        // drawCircles(canvas, ctx, width, height);
-        drawLineDisplacement(canvas, ctx, width, height);
+        // choose randomly from an array of possible draw functions so more can be added later
+        const drawFunctions = [drawLineDisplacement, drawLineTrails, drawCircles];
+        const choice = drawFunctions[Math.floor(Math.random() * drawFunctions.length)];
+        choice(canvas, ctx, width, height);
     }
 
     // Draw initially
@@ -105,7 +107,7 @@ function drawCircles(canvas, ctx, width, height) {
 
 function drawLineDisplacement(canvas, ctx, width, height) {
     ctx.clearRect(0, 0, width, height);
-    // Inside your draw function...
+
     ctx.lineWidth = 2;
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
 
@@ -125,6 +127,34 @@ function drawLineDisplacement(canvas, ctx, width, height) {
 
             if (x === 0) ctx.moveTo(x, y);
             else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+    }
+}
+
+function drawLineTrails(canvas, ctx, width, height) {
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
+
+    let num_trails = 500;
+    // Draw 500 static wind trails
+    for (let i = 0; i < num_trails; i++) {
+        let x = Math.random() * width;
+        let y = Math.random() * height;
+
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+
+        // Trace the path for 40 steps
+        for (let step = 0; step < 40; step++) {
+            // Get a noise value and turn it into an angle (0 to 360 degrees in radians)
+            let angle = perlinNoise(x * 0.004, y * 0.004) * Math.PI * 2;
+
+            // Move the coordinates in that direction
+            x += Math.cos(angle) * 5;
+            y += Math.sin(angle) * 5;
+
+            ctx.lineTo(x, y);
         }
         ctx.stroke();
     }
