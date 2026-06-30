@@ -1,4 +1,6 @@
 let darkModeMql = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+// todo: handle dark light mode
+
 
 function renderHeader() {
     return `
@@ -22,7 +24,7 @@ function renderHeader() {
 function renderFooter() {
     const currentYear = new Date().getFullYear();
     return `
-        <p>vibe coded with gemini | bring me back <a href="/">home</a> | old website</p>
+        <p>vibe coded with gemini | bring me back <a href="/">home</a> | <a href="https://ongzz.vercel.app">old website</a></p>
     `;
 }
 
@@ -33,18 +35,61 @@ const footer = document.getElementById('footer');
 footer.innerHTML += renderFooter();
 
 
-// todo: handle dark light mode
+
+// ------------------------------ CANVAS DRAWINGS ------------------------------
 
 
 
-// =====================================================================
-// 🖌️ STATIC GENERATIVE ART ENGINE
-// =====================================================================
-function drawStaticBackground(canvas, ctx, width, height) {
-    // 1. Clear the canvas (important for when the window resizes)
+const perlinNoise = (() => {
+    // 1. Create a randomized, repeating permutation table once
+    const p = new Uint8Array(512);
+    const perm = Array.from({ length: 256 }, (_, i) => i).sort(() => Math.random() - 0.5);
+    for (let i = 0; i < 512; i++) p[i] = perm[i & 255];
+
+    // 2. Helper math functions
+    const fade = t => t * t * t * (t * (t * 6 - 15) + 10);
+    const lerp = (t, a, b) => a + t * (b - a);
+    const grad = (hash, x, y) => ((hash & 1) ? -x : x) + ((hash & 2) ? -y : y);
+
+    // 3. The actual noise function returned for you to use
+    return (x, y) => {
+        const X = Math.floor(x) & 255, Y = Math.floor(y) & 255;
+        x -= Math.floor(x), y -= Math.floor(y);
+        const u = fade(x), v = fade(y);
+        const A = p[X] + Y, B = p[X + 1] + Y;
+        // Interpolate the dot products of the 4 corners
+        return lerp(v,
+            lerp(u, grad(p[A], x, y), grad(p[B], x - 1, y)),
+            lerp(u, grad(p[A + 1], x, y - 1), grad(p[B + 1], x - 1, y - 1))
+        );
+    };
+})();
+
+initCanvas();
+
+function initCanvas() {
+    const canvas = document.getElementById('header-canvas');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+
+    // Function to size the canvas and trigger the drawing
+    function render() {
+        const width = canvas.width = canvas.offsetWidth;
+        const height = canvas.height = canvas.offsetHeight;
+
+        // drawCircles(canvas, ctx, width, height);
+        drawLineDisplacement(canvas, ctx, width, height);
+    }
+
+    // Draw initially
+    render();
+
+    // Re-draw if the user resizes their browser window so the art doesn't stretch
+    window.addEventListener('resize', render);
+}
+
+function drawCircles(canvas, ctx, width, height) {
     ctx.clearRect(0, 0, width, height);
-
-    // 3. YOUR ART GOES HERE! (Placeholder: Abstract scattered rings)
     ctx.lineWidth = 1.5;
     for (let i = 0; i < 40; i++) {
         ctx.beginPath();
@@ -58,23 +103,29 @@ function drawStaticBackground(canvas, ctx, width, height) {
     }
 }
 
-function initCanvas() {
-    const canvas = document.getElementById('header-canvas');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+function drawLineDisplacement(canvas, ctx, width, height) {
+    ctx.clearRect(0, 0, width, height);
+    // Inside your draw function...
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
 
-    // Function to size the canvas and trigger the drawing
-    function render() {
-        const width = canvas.width = canvas.offsetWidth;
-        const height = canvas.height = canvas.offsetHeight;
-        drawStaticBackground(canvas, ctx, width, height);
+    const lines = 10; // Number of horizontal wavy lines
+
+    for (let i = 0; i < lines; i++) {
+        ctx.beginPath();
+        let baseY = (height / lines) * i;
+
+        for (let x = 0; x < width; x += 5) {
+            // We scale x down so the noise is smooth, and use 'i' as the y-input
+            // so each line gets a unique, but related, wave pattern.
+            let noiseVal = perlinNoise(x * 0.005, i * 0.1);
+
+            // Multiply by 40 to make the waves 40px tall
+            let y = baseY + (noiseVal * 40);
+
+            if (x === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
     }
-
-    // Draw initially
-    render();
-
-    // Re-draw if the user resizes their browser window so the art doesn't stretch
-    window.addEventListener('resize', render);
 }
-
-initCanvas();
