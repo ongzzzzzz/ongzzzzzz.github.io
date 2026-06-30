@@ -33,7 +33,7 @@ const countries = [
     "botswana",
     "zimbabwe",
 ]
-document.getElementById("countries-list").innerHTML = `countries i've travelled to: ${countries.sort().join(', ')}`
+document.getElementById("countries-list").innerHTML = `countries i've been to: ${countries.sort().join(', ')}`
 
 
 // dirty canvas stuff below (proceed with caution)
