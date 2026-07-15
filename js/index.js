@@ -32,6 +32,7 @@ const countries = [
     "south africa",
     "botswana",
     "zimbabwe",
+    "colombia",
 ]
 document.getElementById("countries-list").innerHTML = `countries i've been to: ${countries.sort().join(', ')}`
 
