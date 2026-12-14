@@ -8,7 +8,7 @@ document.getElementById("pfp-img").setAttribute("src", `imgs/pfp${randPFPInt}.jp
 
 
 
-document.getElementById("curr-book").innerHTML = "How the Hippies Saved Physics by David Kaiser";
+document.getElementById("curr-book").innerHTML = "The Light Eaters by Zoë Schlanger";
 
 
 

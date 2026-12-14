@@ -10,8 +10,10 @@
     <link rel="stylesheet" href="../main.css">
     <script src="../main.js" defer></script>
 
+    <!-- pdf.js text-layer styles (keeps text selectable over the rendered page) -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/web/pdf_viewer.css">
     <link rel="stylesheet" href="../css/resume.css">
-    <script src="../js/resume.js" defer></script>
+    <script type="module" src="../js/resume.js"></script>
 </head>
 
 <body>
@@ -19,11 +21,35 @@
 
     <main>
         <div id="prelude">
-            <a href="pdf/resume.pdf">click here for the pdf version</a>
-            <button id="toggle-btn">resume?</button>
+            <div class="cv-choices" role="group" aria-label="resume version">
+                <button class="cv-choice" data-cv="professional" aria-pressed="true">professional</button>
+                <button class="cv-choice" data-cv="academic" aria-pressed="false">academic</button>
+            </div>
+            <a id="pdf-link" href="../files/cv_professional.pdf">pdf version</a>
+            <button id="toggle-btn" disabled>resume?</button>
         </div>
 
-        <div id="resume-div"></div>
+        <p id="resume-status">loading…</p>
+        <script>
+            // ES modules + pdf.js can't load over file://; say so instead of hanging on "loading…"
+            if (location.protocol === "file:") {
+                document.getElementById("resume-status").innerHTML =
+                    "opened as a file, so the browser blocks the scripts. run " +
+                    "<code>python3 -m http.server</code> in the website folder and visit " +
+                    "<a href='http://localhost:8000/pages/resume.html'>localhost:8000/pages/resume.html</a>";
+            }
+        </script>
+        <noscript>
+            <p>this page needs javascript to be fun. the plain versions:
+                <a href="../files/cv_professional.pdf">professional</a>,
+                <a href="../files/cv_academic.pdf">academic</a>.
+            </p>
+        </noscript>
+
+        <div id="resume-stage">
+            <div id="resume-pages"></div>
+            <div id="resume-shards" aria-hidden="true"></div>
+        </div>
     </main>
 
     <footer id="footer"></footer>

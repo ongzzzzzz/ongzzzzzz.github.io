@@ -1,271 +1,331 @@
 /**
- * Google Docs Resume Shadow DOM Pipeline
- * Automatically isolates messy Google Docs styles and fixes alignment on the fly.
- * note to future self: to update resume,
- * (1) modify original google docs
- * (2) download as html
- * (3) replace stuff below :3
- * TODO: make code more readable and intuitive
-**/
+ * resume page: render the LaTeX-compiled PDF with pdf.js, then shatter it.
+ *
+ * to update the resume: compile your .tex, drop the PDF into /files/ with the
+ * same name (cv_professional.pdf / cv_academic.pdf). that's it.
+ *
+ * how it works
+ *  1. pdf.js draws each page onto a canvas (pixel-identical to the PDF).
+ *  2. getTextContent() gives a box per text run; inside each box we look for
+ *     runs of empty pixel columns to find the gaps between words.
+ *  3. each word's pixels are cut out into their own little <canvas> ("shard").
+ *     whatever ink is left (rules, bullets, odd glyphs) is cut into small tiles.
+ *     every pixel ends up in exactly one shard.
+ *  4. at rest you see the crisp full page with an invisible text layer (so you
+ *     can select text) and clickable links. on explode, the shards take over and
+ *     explode.js does the physics.
+ */
 
+import * as pdfjs from "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs";
+import { createExploder } from "./explode.js";
 
-(function () {
-  document.addEventListener("DOMContentLoaded", () => {
-    const container = document.getElementById("resume-div");
-    if (!container) return;
+pdfjs.GlobalWorkerOptions.workerSrc =
+  "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs";
 
-    // =====================================================================
-    // 🛠️ 1. USER CONFIGURATION
-    // =====================================================================
-    const CONFIG = {
-      particleMode: "word",     // 💡 Options: "word" (highly recommended for speed) or "char"
-      gravity: 0.15,            // Lowered slightly for a smoother float
-      frictionBase: 0.96,
-      explosionForce: 20,
-      mouseRadius: 100,
-      mouseRepelStrength: 2.0,
-      windSpeed: 0.0
-    };
+// ----------------------------- config -----------------------------
+const CVS = {
+  professional: "../files/cv_professional.pdf",
+  academic: "../files/cv_academic.pdf",
+};
+const DEFAULT_CV = "professional";
+const PAGE_GAP = 24;     // css px between pages
+const TILE = 12;         // css px, size of leftover-ink tiles
+const ALPHA_MIN = 16;    // a pixel counts as ink above this alpha (0-255)
+const WORD_GAP = 0.2;    // a blank gap wider than this × font size splits words
 
-    // =====================================================================
-    // 🧲 2. CUSTOM BEHAVIORS (Optimized Math)
-    // =====================================================================
-    const Interactions = {
-      applyGravity(p) {
-        p.vy += CONFIG.gravity;
-      },
+// ----------------------------- dom -----------------------------
+const main = document.querySelector("main");
+const stage = document.getElementById("resume-stage");
+const pagesLayer = document.getElementById("resume-pages");
+const shardLayer = document.getElementById("resume-shards");
+const statusEl = document.getElementById("resume-status");
+const toggleBtn = document.getElementById("toggle-btn");
+const pdfLink = document.getElementById("pdf-link");
+const choiceBtns = [...document.querySelectorAll(".cv-choice")];
 
-      applyWind(p) {
-        p.vx += CONFIG.windSpeed;
-      },
+const boom = createExploder(stage, {
+  // let the words fly across the whole <main>, not just the paper
+  bounds: () => {
+    const s = stage.getBoundingClientRect(), m = main.getBoundingClientRect();
+    return { left: m.left - s.left, right: m.right - s.left, bottom: stage.clientHeight };
+  },
+});
 
-      // HIGH-PERFORMANCE MOUSE REPEL
-      applyMouseRepel(p, mouse) {
-        if (!mouse.active) return;
+const docs = {};          // cv key -> pdf.js document promise
+let atlasUrls = [];       // blob URLs of the shard atlases currently on screen
+let currentCV = null;
+let buildToken = 0;
+let builtWidth = 0;
+let staleLayout = false;  // window resized mid-explosion
 
-        const currentX = p.originX + p.x;
-        const currentY = p.originY + p.y;
+// ----------------------------- build -----------------------------
+async function build(key) {
+  const token = ++buildToken;
+  setStatus("loading…");
+  toggleBtn.disabled = true;
 
-        const dx = currentX - mouse.x;
-        const dy = currentY - mouse.y;
+  try {
+    docs[key] ??= pdfjs.getDocument(CVS[key]).promise;
+    const pdf = await docs[key];
+    const cssWidth = stage.clientWidth;
 
-        // Optimization: Use squared distance to avoid calculating costly square roots
-        // for particles that are far away from the cursor.
-        const distanceSq = dx * dx + dy * dy;
-        const radiusSq = CONFIG.mouseRadius * CONFIG.mouseRadius;
+    const pageEls = [], shards = [], urls = [];
+    let top = 0;
+    for (let n = 1; n <= pdf.numPages; n++) {
+      const page = await pdf.getPage(n);
+      const res = await buildPage(page, cssWidth, top);
+      urls.push(res.url);
+      if (token !== buildToken) { urls.forEach((u) => URL.revokeObjectURL(u)); return; } // a newer build won
+      pageEls.push(res.pageEl);
+      shards.push(...res.shards);
+      top += res.height + PAGE_GAP;
+    }
 
-        if (distanceSq < radiusSq && distanceSq > 0) {
-          const distance = Math.sqrt(distanceSq); // Only run sqrt if within range!
-          const force = (CONFIG.mouseRadius - distance) / CONFIG.mouseRadius;
-          p.vx += (dx / distance) * force * CONFIG.mouseRepelStrength;
-          p.vy += (dy / distance) * force * CONFIG.mouseRepelStrength;
-        }
-      },
+    pagesLayer.replaceChildren(...pageEls);
+    shardLayer.replaceChildren(...shards.map((s) => s.el));
+    stage.style.height = `${top - PAGE_GAP}px`;
+    boom.setParticles(shards);
+    atlasUrls.forEach((u) => URL.revokeObjectURL(u));
+    atlasUrls = urls;
+    builtWidth = cssWidth;
+    setStatus("");
+    toggleBtn.disabled = false;
+  } catch (err) {
+    console.error(err);
+    if (token !== buildToken) return;
+    setStatus("couldn't load the interactive version :( ", CVS[key]);
+  }
+}
 
-      applyExplosion(p) {
-        p.vx = (Math.random() - 0.5) * CONFIG.explosionForce;
-        p.vy = (Math.random() - 0.8) * CONFIG.explosionForce;
-      }
-    };
+async function buildPage(page, cssWidth, top) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const cssScale = cssWidth / page.getViewport({ scale: 1 }).width;
+  const cssVp = page.getViewport({ scale: cssScale });
+  const vp = page.getViewport({ scale: cssScale * dpr });
 
-    // =====================================================================
-    // ⚙️ 3. CORE ENGINE
-    // =====================================================================
+  // 1. crisp render, transparent background so shards overlap nicely in flight
+  const canvas = document.createElement("canvas");
+  canvas.className = "cv-render";
+  canvas.width = Math.ceil(vp.width);
+  canvas.height = Math.ceil(vp.height);
+  canvas.style.width = `${canvas.width / dpr}px`;
+  canvas.style.height = `${canvas.height / dpr}px`;
+  await page.render({
+    canvasContext: canvas.getContext("2d"),
+    viewport: vp,
+    background: "rgba(0,0,0,0)",
+  }).promise;
 
-    // --- Google Docs Import & Cleanup ---
-    // --- 1. GOOGLE DOCS CSS STYLES ---
-    // Copy everything inside the <style> tags of your exported file.
-    const docsCSS = String.raw`
-        /* --- PASTE RAW CSS BELOW THIS LINE --- */
-        @import url(https://themes.googleusercontent.com/fonts/css?kit=fpjTOVmNbO4Lz34iLyptLUXza5VhXqVC6o75Eld_V98);ul.lst-kix_5o9ok1etg18a-0{list-style-type:none}.lst-kix_5o9ok1etg18a-3>li:before{content:"\0025cf   "}.lst-kix_5o9ok1etg18a-2>li:before{content:"\0025a0   "}.lst-kix_5o9ok1etg18a-4>li:before{content:"\0025cb   "}.lst-kix_dysecpdc82x6-0>li:before{content:"\0025cf   "}.lst-kix_dysecpdc82x6-2>li:before{content:"\0025a0   "}ul.lst-kix_dysecpdc82x6-8{list-style-type:none}ul.lst-kix_dysecpdc82x6-6{list-style-type:none}.lst-kix_dysecpdc82x6-1>li:before{content:"\0025cb   "}.lst-kix_dysecpdc82x6-5>li:before{content:"\0025a0   "}ul.lst-kix_dysecpdc82x6-7{list-style-type:none}ul.lst-kix_5o9ok1etg18a-8{list-style-type:none}ul.lst-kix_5o9ok1etg18a-7{list-style-type:none}.lst-kix_5o9ok1etg18a-0>li:before{content:"\0025cf   "}ul.lst-kix_5o9ok1etg18a-6{list-style-type:none}.lst-kix_5o9ok1etg18a-8>li:before{content:"\0025a0   "}ul.lst-kix_5o9ok1etg18a-5{list-style-type:none}.lst-kix_dysecpdc82x6-6>li:before{content:"\0025cf   "}.lst-kix_5o9ok1etg18a-1>li:before{content:"\0025cb   "}ul.lst-kix_5o9ok1etg18a-4{list-style-type:none}ul.lst-kix_5o9ok1etg18a-3{list-style-type:none}ul.lst-kix_5o9ok1etg18a-2{list-style-type:none}ul.lst-kix_5o9ok1etg18a-1{list-style-type:none}.lst-kix_dysecpdc82x6-7>li:before{content:"\0025cb   "}.lst-kix_dysecpdc82x6-8>li:before{content:"\0025a0   "}.lst-kix_5o9ok1etg18a-7>li:before{content:"\0025cb   "}ul.lst-kix_dysecpdc82x6-4{list-style-type:none}ul.lst-kix_dysecpdc82x6-5{list-style-type:none}.lst-kix_5o9ok1etg18a-6>li:before{content:"\0025cf   "}ul.lst-kix_dysecpdc82x6-2{list-style-type:none}ul.lst-kix_dysecpdc82x6-3{list-style-type:none}.lst-kix_5o9ok1etg18a-5>li:before{content:"\0025a0   "}ul.lst-kix_dysecpdc82x6-0{list-style-type:none}ul.lst-kix_dysecpdc82x6-1{list-style-type:none}.lst-kix_dysecpdc82x6-4>li:before{content:"\0025cb   "}.lst-kix_dysecpdc82x6-3>li:before{content:"\0025cf   "}ol{margin:0;padding:0}table td,table th{padding:0}.c2{-webkit-text-decoration-skip:none;color:#000000;font-weight:700;text-decoration:underline;vertical-align:baseline;text-decoration-skip-ink:none;font-size:14pt;font-family:"Calibri";font-style:normal}.c14{-webkit-text-decoration-skip:none;color:#000000;font-weight:700;text-decoration:underline;vertical-align:baseline;text-decoration-skip-ink:none;font-size:18pt;font-family:"Calibri";font-style:normal}.c6{color:#000000;font-weight:400;text-decoration:none;vertical-align:baseline;font-size:5pt;font-family:"Calibri";font-style:normal}.c1{color:#000000;font-weight:400;text-decoration:none;vertical-align:baseline;font-size:12pt;font-family:"Calibri";font-style:normal}.c16{color:#000000;font-weight:400;text-decoration:none;vertical-align:baseline;font-size:14pt;font-family:"Calibri";font-style:normal}.c15{text-decoration-skip-ink:none;font-size:14pt;font-family:"Calibri";-webkit-text-decoration-skip:none;font-weight:700;text-decoration:underline}.c8{color:#000000;text-decoration:none;vertical-align:baseline;font-style:italic}.c11{padding-top:0.6pt;padding-bottom:0pt;line-height:1.0;text-align:center}.c10{-webkit-text-decoration-skip:none;color:#1155cc;text-decoration:underline;text-decoration-skip-ink:none}.c0{padding-top:0.6pt;padding-bottom:0pt;line-height:1.0;text-align:left}.c3{font-size:12pt;font-family:"Calibri";font-style:italic;font-weight:700}.c4{font-size:12pt;font-weight:400;font-family:"Calibri"}.c12{font-size:12pt;font-weight:700;font-family:"Calibri"}.c7{background-color:#ffffff;max-width:584.9pt;padding:7.2pt 12.8pt 7.2pt 14.4pt}.c9{color:inherit;text-decoration:inherit}.c5{height:11pt}.c13{font-style:italic}.title{padding-top:24pt;color:#000000;font-weight:700;font-size:36pt;padding-bottom:6pt;font-family:"Times New Roman";line-height:1.0;page-break-after:avoid;text-align:left}.subtitle{padding-top:18pt;color:#666666;font-size:24pt;padding-bottom:4pt;font-family:"Georgia";line-height:1.0;page-break-after:avoid;font-style:italic;text-align:left}li{color:#000000;font-size:11pt;font-family:"Times New Roman"}p{margin:0;color:#000000;font-size:11pt;font-family:"Times New Roman"}h1{padding-top:0pt;color:#000000;font-weight:700;font-size:11pt;padding-bottom:0pt;font-family:"Times New Roman";line-height:1.0;text-align:left}h2{padding-top:18pt;color:#000000;font-weight:700;font-size:18pt;padding-bottom:4pt;font-family:"Times New Roman";line-height:1.0;page-break-after:avoid;text-align:left}h3{padding-top:14pt;color:#000000;font-weight:700;font-size:14pt;padding-bottom:4pt;font-family:"Times New Roman";line-height:1.0;page-break-after:avoid;text-align:left}h4{padding-top:12pt;color:#000000;font-weight:700;font-size:12pt;padding-bottom:2pt;font-family:"Times New Roman";line-height:1.0;page-break-after:avoid;text-align:left}h5{padding-top:11pt;color:#000000;font-weight:700;font-size:11pt;padding-bottom:2pt;font-family:"Times New Roman";line-height:1.0;page-break-after:avoid;text-align:left}h6{padding-top:10pt;color:#000000;font-weight:700;font-size:10pt;padding-bottom:2pt;font-family:"Times New Roman";line-height:1.0;page-break-after:avoid;text-align:left}
-        /* --- PASTE RAW CSS ABOVE THIS LINE --- */
-    `;
+  const pageEl = document.createElement("div");
+  pageEl.className = "cv-page";
+  pageEl.style.top = `${top}px`;
+  pageEl.style.width = `${cssVp.width}px`;
+  pageEl.style.height = `${cssVp.height}px`;
+  pageEl.style.setProperty("--scale-factor", cssScale);
+  pageEl.append(canvas);
 
-    // --- 2. GOOGLE DOCS HTML CONTENT ---
-    // Copy everything from inside the <body> tags. Leave the wrapping <div> below so class layouts remain intact.
-    let docsHTML = `
-        <div class="c15 doc-content">
-            <!-- --- PASTE RAW HTML BELOW THIS LINE --- -->
-            <p class="c0 c5"><span class="c6"></span></p><p class="c11"><span class="c14">Zhi Zheng (ZZ) Ong</span></p><p class="c11"><span class="c4">+1(617)-251-2582 &bull; </span><span class="c10 c4"><a class="c9" href="mailto:ongzz@mit.edu">ongzz@mit.edu</a></span><span class="c4">&nbsp;&bull; </span><span class="c10 c4"><a class="c9" href="https://www.google.com/url?q=http://linkedin.com/in/ongzz/&amp;sa=D&amp;source=editors&amp;ust=1782740309066497&amp;usg=AOvVaw0fDeNXVTJa8fsbrBiBUpbh">linkedin.com/in/ongzz</a></span><span class="c4">&nbsp;&bull; </span><span class="c10 c4"><a class="c9" href="https://www.google.com/url?q=http://github.com/ongzzzzzz&amp;sa=D&amp;source=editors&amp;ust=1782740309066694&amp;usg=AOvVaw3Trt3CBly1_leYAiD_cG1Q">github.com/ongzzzzzz</a></span><span class="c4">&nbsp;&bull; </span><span class="c4 c10"><a class="c9" href="https://www.google.com/url?q=http://web.mit.edu/ongzz/www&amp;sa=D&amp;source=editors&amp;ust=1782740309066829&amp;usg=AOvVaw0OcEgI5A7rexMM3QccD9Qe">web.mit.edu/ongzz/www</a></span></p><p class="c0 c5"><span class="c6"></span></p><p class="c0"><span class="c15">Education</span><span class="c16">&nbsp;</span></p><p class="c0"><span class="c12">Massachusetts Institute of Technology </span><span class="c4">|</span><span class="c4">&nbsp;Cambridge, MA, USA&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Class of &lsquo;28</span></p><p class="c0"><span class="c1">Physics (8), EECS (6-5), GPA: 4.9/5.0 </span></p><p class="c0"><span class="c1">Relevant Coursework: Quantum III, Statistical Physics, Stochastic Dynamics, Machine Learning, Circuits, Intro to Algorithms, Micro/Nano Engineering, Systems Biology, Observational Astronomy, Coffee Science</span></p><p class="c0 c5"><span class="c6"></span></p><p class="c0"><span class="c2">Experience</span></p><p class="c0"><span class="c3">University of Hamburg - Summer Research Intern</span><span class="c4">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Summer &lsquo;26</span></p><p class="c0"><span class="c1">Worked on quantum simulations to find stable noncollinear magnetism in quantum computers.</span></p><p class="c0"><span class="c3">6.200: Electrical Circuits - Lab Assistant</span><span class="c4">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Jan &lsquo;25 - Dec &lsquo;25</span></p><p class="c0"><span class="c1">Worked with professors, teaching assistants, and other lab assistants to run labs, provide checkoffs, and run weekly office hours, providing mentorship to ~100 MIT undergraduate students.</span></p><p class="c0"><span class="c3">MIT Kavli Institute - Undergraduate Researcher &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Sep &lsquo;24 - May &lsquo;25</span></p><p class="c0"><span class="c4">Ran analysis in Python to characterize CMOS chip on an astronomical camera. (</span><span class="c10 c4"><a class="c9" href="https://www.google.com/url?q=https://www.spiedigitallibrary.org/journals/Journal-of-Astronomical-Telescopes-Instruments-and-Systems/volume-11/issue-02/026003/Characterization-of-the-Teledyne-COSMOS-camera--a-large-format/10.1117/1.JATIS.11.2.026003.full&amp;sa=D&amp;source=editors&amp;ust=1782740309071684&amp;usg=AOvVaw3awbb99UfSsK7hjFn8fldz">Publication Link</a></span><span class="c1">)</span></p><p class="c0"><span class="c1">Wrote code to calculate the Hubble constant from TESS measurements of Cepheid variables </span></p><p class="c0 c5"><span class="c6"></span></p><p class="c0"><span class="c2">Leadership &amp; Activities</span></p><p class="c0"><span class="c3">MIT International Students Association - Executive &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Sep &lsquo;25 - Present</span></p><p class="c0"><span class="c1">Hosted big events (study breaks, cultural fairs) @ MIT and helped run international orientation for incoming freshmen.</span></p><p class="c0"><span class="c3">MIT Science Olympiad - Event Supervisor</span><span class="c4">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Sep &lsquo;24 - Jan &lsquo;26</span></p><p class="c0"><span class="c1">Collaborated with event supervisors to prepare Material Science (2025) and Circuit Lab (2026) for &gt; 200 students.</span></p><p class="c0"><span class="c3">MIT Global Teaching Labs (South Africa, Botswana) - Participant</span><span class="c4">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Jan &lsquo;26</span></p><p class="c0"><span class="c1">Taught spectroscopy, quantum key distribution, and quantum biology at a summer bootcamp for &gt; 100 high schoolers in Southern Africa as part of MIT&rsquo;s international initiatives.</span></p><p class="c0"><span class="c3">MIT iQuHACK - Executive</span><span class="c4">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c4 c8">Sep &lsquo;25 - Jan &lsquo;26</span></p><p class="c0"><span class="c1">Helped organize MIT&rsquo;s premiere quantum hackathon, bringing quantum computing companies and undergrads together.</span></p><p class="c0"><span class="c3">International Olympiads - Malaysian Team Leader</span><span class="c4">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Oct &lsquo;23 - Present</span></p><p class="c0"><span class="c1">Won Bronze (2022) and Silver (2023) Medals in the International Physics Olympiad (IPhO) and Honourable Mention (2022) and Gold (2023) Medals in the International Astronomy and Astrophysics Olympiad (IOAA).</span></p><p class="c0"><span class="c1">Prepared handouts, lectures, and experimental training (physical &amp; virtual) for the national team, which helped students secure 1 Bronze, 2 Silver medals in 2024, 3 Bronze medals in 2025. </span></p><p class="c0"><span class="c3">Association of Malaysians in the International Science Olympiads (AMISO) - President</span><span class="c4">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Jun &lsquo;23 - Jul &lsquo;24</span></p><p class="c0"><span class="c4">Disseminated information on the Olympiads to promote self-guided learning in Malaysia through </span><span class="c10 c4"><a class="c9" href="https://www.google.com/url?q=https://instagram.com/amiso.my&amp;sa=D&amp;source=editors&amp;ust=1782740309074229&amp;usg=AOvVaw0lHSrjB1s6gO4L3N989g9R">social media</a></span><span class="c4">&nbsp;and a </span><span class="c10 c4"><a class="c9" href="https://www.google.com/url?q=https://amiso.my/&amp;sa=D&amp;source=editors&amp;ust=1782740309074381&amp;usg=AOvVaw20phe2CFH5snuB6F4Zu6iF">centralized website</a></span><span class="c1">&nbsp;for all competitions (@amiso.my), which garnered &gt;2k views/visits each.</span></p><p class="c0"><span class="c1">Hosted 2 national STEM events, with ~2.5k students participating online and coordinating ~300 in-person events</span></p><p class="c0 c5"><span class="c6"></span></p><p class="c0"><span class="c2">Projects</span></p><p class="c0"><span class="c3">MIT Physics Departmental Programs - Grader &amp; Mentor</span><span class="c4">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Sep &lsquo;25 - Present</span></p><p class="c0"><span class="c1">Graded mechanics, quantum, and statistical physics, and mentored 3 mentees each semester in each class.</span></p><p class="c0"><span class="c3">MIT Directed Reading Program - Mentee</span><span class="c4">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Dec &lsquo;24 - Jan &lsquo;25</span></p><p class="c0"><span class="c1">Learned active matter modelling and wrote code to simulate bird flocking, which was used to simulate and study phase transitions, which could be used for swarm robotics or to model crowd/traffic dynamics.</span></p><p class="c0"><span class="c3">MIT Splash - Volunteer Teacher</span><span class="c4">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span class="c8 c4">Nov &lsquo;24 - Dec &lsquo;26</span></p><p class="c0"><span class="c1">Taught introductory amateur astronomy and gave a tour of modern physics to &gt; 100 high schoolers from grades 6-12.</span></p><p class="c0 c5"><span class="c6"></span></p><p class="c0"><span class="c2">Skills &amp; Interests</span></p><p class="c0"><span class="c4 c13">Technical:</span><span class="c1">&nbsp;Python, C++, Javascript, React, Node.js, LaTeX, Git, Image Processing, Data Analysis, Circuits</span></p><p class="c0"><span class="c4 c13">Languages:</span><span class="c1">&nbsp;English, Chinese, Malay</span></p><p class="c0"><span class="c4 c13">Activities/Interests:</span><span class="c4">&nbsp;Theta Xi Fraternity, MIT Campus Tour Guide, Makerspace Mentor, Stargazing, Music, Glassblowing</span></p>
-            <!-- --- PASTE RAW HTML ABOVE THIS LINE --- -->
-        </div>
-    `;
+  // 2. invisible selectable text layer
+  const textContent = await page.getTextContent();
+  const textLayer = document.createElement("div");
+  textLayer.className = "textLayer";
+  pageEl.append(textLayer);
+  await new pdfjs.TextLayer({ textContentSource: textContent, container: textLayer, viewport: cssVp }).render();
 
-    const alignmentRegex = /(?:&nbsp;){4,}(?:<\/span>\s*<span[^>]*>)?([^<]+)/gi;
-    docsHTML = docsHTML.replace(alignmentRegex, '<span style="float: right;">$1</span>');
-
-    // --- Mount Shadow DOM ---
-    const shadow = container.attachShadow({ mode: "open" });
-    shadow.innerHTML = `
-      <style>
-        :host { display: block; position: relative; }
-
-        .doc-content {
-          overflow: visible;
-          margin: 0 auto;
-
-          /* 📏 FIX 1: EXACT GOOGLE DOCS PAGE WIDTH */
-          /* 8.5 inches matches a standard US Letter page width precisely */
-          max-width: 10in !important;
-          padding-inline: 0.75in !important;   /* Re-creates clean 0.75-inch document margins */
-          box-sizing: border-box;       /* Ensures padding doesn't distort the 8.5in width */
-        }
-
-        /* ↕️ FIX 2: CUSTOM LINE SPACING */
-        /* Google Docs hardcodes individual line-heights. This forces your rule over them. */
-        .doc-content p,
-        .doc-content span {
-          line-height: 1.35 !important;  /* 👈 Tweak this number (e.g., 1.15, 1.4, 1.5) to your liking */
-        }
-
-        /* Optional: Controls the spacing between bullet points or paragraph blocks */
-        .doc-content p {
-          margin-bottom: 4px !important;
-        }
-
-        .particle-char {
-          display: inline-block;
-          will-change: transform; /* Hint to browser to leverage GPU acceleration */
-          transform: translate3d(0px, 0px, 0px);
-        }
-        .particle-char.returning {
-          transition: transform 0.6s cubic-bezier(0.25, 1, 0.5, 1);
-          transform: translate3d(0px, 0px, 0px) !important;
-        }
-
-        @media (min-width: 1024px) and (pointer: fine) {
-          #particle-toggle-btn { display: block; }
-        }
-
-        ${docsCSS}
-      </style>
-
-      <div id="physics-boundary">${docsHTML}</div>
-    `;
-
-    const state = {
-      isSimulating: false,
-      particles: [],
-      mouse: { x: 0, y: 0, active: false }
-    };
-
-    const toggleBtn = document.getElementById("toggle-btn");
-    const boundary = shadow.getElementById("physics-boundary");
-
-    boundary.addEventListener('mousemove', (e) => {
-      const rect = boundary.getBoundingClientRect();
-      state.mouse.x = e.clientX - rect.left;
-      state.mouse.y = e.clientY - rect.top;
-      state.mouse.active = true;
+  // 3. clickable links (hyperref annotations)
+  const linkLayer = document.createElement("div");
+  linkLayer.className = "link-layer";
+  for (const a of await page.getAnnotations()) {
+    if (a.subtype !== "Link" || !a.url) continue;
+    const [x1, y1, x2, y2] = cssVp.convertToViewportRectangle(a.rect);
+    const link = document.createElement("a");
+    link.href = a.url;
+    if (!a.url.startsWith("mailto:")) { link.target = "_blank"; link.rel = "noopener"; }
+    link.title = a.url.replace(/^mailto:/, "");
+    Object.assign(link.style, {
+      left: `${Math.min(x1, x2)}px`, top: `${Math.min(y1, y2)}px`,
+      width: `${Math.abs(x2 - x1)}px`, height: `${Math.abs(y2 - y1)}px`,
     });
-    boundary.addEventListener('mouseleave', () => state.mouse.active = false);
+    linkLayer.append(link);
+  }
+  pageEl.append(linkLayer);
 
-    // Optimized Multi-Mode Parser
-    function parseTextToParticles(element) {
-      Array.from(element.childNodes).forEach(node => {
-        if (node.nodeType === Node.TEXT_NODE) {
-          const rawText = node.nodeValue;
-          if (!rawText.trim()) return;
+  // 4. shatter
+  const { shards, url } = await shatter(canvas, vp, textContent, dpr, top);
+  return { pageEl, shards, url, height: cssVp.height };
+}
 
-          const fragment = document.createDocumentFragment();
+// ----------------------------- shattering -----------------------------
+// every shard's pixels get packed into ONE atlas image; each shard is a plain
+// <div> showing its slice of it via background-position. (one <canvas> per
+// shard costs a backing buffer each and eats gigabytes with ~thousands of them.)
+async function shatter(source, vp, textContent, dpr, pageTop) {
+  const W = source.width, H = source.height;
+  const residual = document.createElement("canvas");
+  residual.width = W; residual.height = H;
+  const rctx = residual.getContext("2d", { willReadFrequently: true });
+  rctx.drawImage(source, 0, 0);
 
-          if (CONFIG.particleMode === "word") {
-            // Split by whitespace chunks to create word nodes instead of single letters
-            const tokens = rawText.split(/(\s+)/);
-            tokens.forEach(token => {
-              if (token.trim() === "") {
-                fragment.appendChild(document.createTextNode(token));
-              } else {
-                const span = document.createElement('span');
-                span.textContent = token;
-                span.className = 'particle-char';
-                fragment.appendChild(span);
-              }
-            });
-          } else {
-            // Standard Character Fallback
-            for (let char of rawText) {
-              if (char === ' ' || char === '\u00A0') {
-                fragment.appendChild(document.createTextNode(char));
-              } else {
-                const span = document.createElement('span');
-                span.textContent = char;
-                span.className = 'particle-char';
-                fragment.appendChild(span);
-              }
-            }
+  const pieces = []; // { sx, sy, sw, sh, img: ImageData }
+  // cut a device-pixel rect out of `residual`
+  const take = (sx, sy, sw, sh) => {
+    if (sw <= 0 || sh <= 0) return;
+    pieces.push({ sx, sy, sw, sh, img: rctx.getImageData(sx, sy, sw, sh) });
+    rctx.clearRect(sx, sy, sw, sh); // so no pixel is ever claimed twice
+  };
+
+  // --- words ---
+  for (const it of textContent.items) {
+    if (!it.str || !it.str.trim() || !it.width) continue;
+    const m = pdfjs.Util.transform(vp.transform, it.transform);
+    if (Math.abs(m[1]) > 1e-3 || Math.abs(m[2]) > 1e-3) continue; // rotated text -> tiles
+    const fh = Math.abs(m[3]);
+
+    const x0 = Math.max(0, Math.floor(m[4] - 1));
+    const x1 = Math.min(W, Math.ceil(m[4] + it.width * vp.scale + 1));
+    const y0 = Math.max(0, Math.floor(m[5] - fh * 0.85));
+    const y1 = Math.min(H, Math.ceil(m[5] + fh * 0.28));
+    const bw = x1 - x0, bh = y1 - y0;
+    if (bw <= 0 || bh <= 0) continue;
+
+    const px = rctx.getImageData(x0, y0, bw, bh).data;
+    const inkAt = (x, y) => px[(y * bw + x) * 4 + 3] > ALPHA_MIN;
+
+    // which columns have any ink?
+    const colInk = new Uint8Array(bw);
+    for (let x = 0; x < bw; x++)
+      for (let y = 0; y < bh; y++) if (inkAt(x, y)) { colInk[x] = 1; break; }
+
+    // group inked columns into words, splitting on wide blank gaps
+    const gap = Math.max(2, fh * WORD_GAP);
+    const words = [];
+    let start = -1, last = -1;
+    for (let x = 0; x < bw; x++) {
+      if (!colInk[x]) continue;
+      if (start < 0) start = x;
+      else if (x - last - 1 >= gap) { words.push([start, last]); start = x; }
+      last = x;
+    }
+    if (start >= 0) words.push([start, last]);
+
+    for (const [a, b] of words) {
+      let top = -1, bottom = -1;
+      for (let y = 0; y < bh; y++)
+        for (let x = a; x <= b; x++)
+          if (inkAt(x, y)) { if (top < 0) top = y; bottom = y; break; }
+      if (top < 0) continue;
+      const sx = Math.max(0, x0 + a - 1), ex = Math.min(W, x0 + b + 2);
+      const sy = Math.max(0, y0 + top - 1), ey = Math.min(H, y0 + bottom + 2);
+      take(sx, sy, ex - sx, ey - sy);
+    }
+  }
+
+  // --- leftover ink (rules, bullets drawn as paths, etc.) -> tiles ---
+  const t = Math.max(4, Math.round(TILE * dpr));
+  const all = rctx.getImageData(0, 0, W, H).data;
+  for (let ty = 0; ty < H; ty += t) {
+    for (let tx = 0; tx < W; tx += t) {
+      let minX = Infinity, minY = Infinity, maxX = -1, maxY = -1;
+      const ex = Math.min(W, tx + t), ey = Math.min(H, ty + t);
+      for (let y = ty; y < ey; y++)
+        for (let x = tx; x < ex; x++)
+          if (all[(y * W + x) * 4 + 3] > 0) {
+            if (x < minX) minX = x; if (x > maxX) maxX = x;
+            if (y < minY) minY = y; if (y > maxY) maxY = y;
           }
-          node.parentNode.replaceChild(fragment, node);
-        } else if (node.nodeType === Node.ELEMENT_NODE && node.tagName !== 'STYLE') {
-          parseTextToParticles(node);
-        }
-      });
+      if (maxX >= 0) take(minX, minY, maxX - minX + 1, maxY - minY + 1);
     }
+  }
 
-    parseTextToParticles(boundary);
+  // --- pack all pieces into one atlas (simple shelf packing, 1px gutters) ---
+  const AW = W;
+  let ax = 0, ay = 0, shelfH = 0;
+  for (const p of pieces) {
+    if (ax + p.sw > AW) { ax = 0; ay += shelfH + 1; shelfH = 0; }
+    p.ax = ax; p.ay = ay;
+    ax += p.sw + 1;
+    shelfH = Math.max(shelfH, p.sh);
+  }
+  const atlas = document.createElement("canvas");
+  atlas.width = AW;
+  atlas.height = Math.max(1, ay + shelfH);
+  const actx = atlas.getContext("2d");
+  for (const p of pieces) actx.putImageData(p.img, p.ax, p.ay);
 
-    // Map and cache particle layout geometry coordinates
-    shadow.querySelectorAll('.particle-char').forEach(el => {
-      const offset = el.getBoundingClientRect();
-      const parentOffset = boundary.getBoundingClientRect();
+  const blob = await new Promise((done) => atlas.toBlob(done));
+  const url = URL.createObjectURL(blob);
+  atlas.width = atlas.height = 0; // free it now, the blob has the pixels
+  const img = new Image();
+  img.src = url;
+  await img.decode(); // so shards never flash blank on the first explode
 
-      state.particles.push({
-        element: el,
-        originX: offset.left - parentOffset.left,
-        originY: offset.top - parentOffset.top,
-        x: 0, y: 0, vx: 0, vy: 0,
-        friction: CONFIG.frictionBase + Math.random() * 0.02
-      });
-    });
-
-    // --- High-Performance Cached Unrolled Loop ---
-    function updateSimulation() {
-      if (!state.isSimulating) return;
-
-      const len = state.particles.length;
-      const mouse = state.mouse;
-
-      for (let i = 0; i < len; i++) {
-        const p = state.particles[i];
-
-        Interactions.applyGravity(p);
-        Interactions.applyWind(p);
-        Interactions.applyMouseRepel(p, mouse);
-
-        p.vx *= p.friction;
-        p.vy *= p.friction;
-        p.x += p.vx;
-        p.y += p.vy;
-
-        p.element.style.transform = `translate3d(${p.x}px, ${p.y}px, 0px)`;
-      }
-      requestAnimationFrame(updateSimulation);
-    }
-
-    // --- Start/Stop Controller ---
-    toggleBtn.addEventListener("click", () => {
-      state.isSimulating = !state.isSimulating;
-
-      if (state.isSimulating) {
-        toggleBtn.textContent = "restart!!";
-        toggleBtn.classList.add("active");
-
-        state.particles.forEach(p => {
-          p.element.classList.remove("returning");
-          Interactions.applyExplosion(p);
-        });
-
-        updateSimulation();
-      } else {
-        toggleBtn.textContent = "resume?";
-        toggleBtn.classList.remove("active");
-
-        state.particles.forEach(p => {
-          p.element.classList.add("returning");
-          p.x = 0; p.y = 0; p.vx = 0; p.vy = 0;
-        });
-      }
-    });
-
+  const bgSize = `${AW / dpr}px ${img.height / dpr}px`;
+  const shards = pieces.map((p) => {
+    const x = p.sx / dpr, y = p.sy / dpr + pageTop, w = p.sw / dpr, h = p.sh / dpr;
+    const el = document.createElement("div");
+    el.className = "shard";
+    el.style.cssText =
+      `left:${x}px;top:${y}px;width:${w}px;height:${h}px;` +
+      `background-image:url(${url});background-size:${bgSize};` +
+      `background-position:${-p.ax / dpr}px ${-p.ay / dpr}px`;
+    return { el, ox: x, oy: y, w, h };
   });
-})();
+  return { shards, url };
+}
+
+// ----------------------------- ui -----------------------------
+function setStatus(text, fallbackHref) {
+  statusEl.textContent = text;
+  if (fallbackHref) {
+    const a = document.createElement("a");
+    a.href = fallbackHref;
+    a.textContent = "here's the pdf instead";
+    statusEl.append(a);
+  }
+  statusEl.hidden = !text;
+}
+
+async function putBack() {
+  toggleBtn.textContent = "resume?";
+  toggleBtn.classList.remove("active");
+  await boom.reset();
+  if (boom.running) return; // exploded again while gliding home
+  stage.classList.remove("exploded");
+  if (staleLayout) { staleLayout = false; build(currentCV); }
+}
+
+toggleBtn.addEventListener("click", () => {
+  if (boom.running) return putBack();
+  stage.classList.add("exploded");
+  toggleBtn.textContent = "restart!!";
+  toggleBtn.classList.add("active");
+  boom.explode();
+});
+
+async function choose(key, push = true) {
+  if (!CVS[key]) key = DEFAULT_CV;
+  if (key === currentCV) return;
+  currentCV = key;
+  for (const b of choiceBtns) b.setAttribute("aria-pressed", String(b.dataset.cv === key));
+  pdfLink.href = CVS[key];
+  if (push) {
+    const url = new URL(location.href);
+    url.searchParams.set("cv", key);
+    history.replaceState(null, "", url);
+  }
+  if (boom.running) await putBack();
+  build(key);
+}
+
+for (const b of choiceBtns) b.addEventListener("click", () => choose(b.dataset.cv));
+
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (stage.clientWidth === builtWidth) return;
+    if (boom.running) staleLayout = true;
+    else build(currentCV);
+  }, 200);
+});
+
+choose(new URLSearchParams(location.search).get("cv") ?? DEFAULT_CV, false);
